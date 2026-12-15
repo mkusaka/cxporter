@@ -65,7 +65,7 @@ jobs:
     name: Package (${{ matrix.label }})
     needs: release
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       contents: write
     strategy:
