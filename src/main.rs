@@ -34,6 +34,7 @@ use codex_core::config::ConfigOverrides;
 use codex_core::plugins_manager_for_config;
 use codex_exec_server::EnvironmentManager;
 use codex_exec_server::ExecServerRuntimeOptions;
+use codex_extension_api::McpServerContributionContext;
 use codex_keyring_store::DefaultKeyringStore;
 use codex_keyring_store::KeyringStore;
 use codex_login::AuthManager;
@@ -42,7 +43,9 @@ use codex_mcp::McpConfig;
 use codex_mcp::McpRuntime;
 use codex_mcp::McpRuntimeContext;
 use codex_mcp::McpRuntimeInput;
+use codex_mcp::McpServerKey;
 use codex_mcp::McpStartupPolicy;
+use codex_mcp::McpToolStartup;
 use codex_mcp::ToolInfo;
 use codex_mcp::codex_apps_tools_cache_key;
 use codex_mcp::compute_auth_statuses;
@@ -636,7 +639,9 @@ async fn load_state(config_overrides: &CliConfigOverrides) -> Result<CodexState>
         Arc::clone(&auth_manager),
     ));
     let mcp_manager = McpManager::new(plugins_manager);
-    let mcp_config = mcp_manager.runtime_config(&config).await;
+    let mcp_config = mcp_manager
+        .runtime_config(McpServerContributionContext::global(&config))
+        .await;
     let auth = auth_manager.auth().await;
     let runtime_context = load_runtime_context(&config).await?;
 
@@ -680,6 +685,11 @@ async fn load_runtime_context(config: &Config) -> Result<McpRuntimeContext> {
     ))
 }
 
+/// Plugin servers are registered under environment-scoped keys; resolve by name like Codex does.
+fn server_key(config: &McpConfig, name: &str) -> McpServerKey {
+    config.mcp_server_catalog.resolve_server_key(name, None)
+}
+
 async fn manager_bundle(state: &CodexState, server: Option<&str>) -> Result<ManagerBundle> {
     let servers = server
         .map(|server_name| vec![server_name.to_string()])
@@ -693,16 +703,21 @@ async fn manager_bundle_for_servers(
 ) -> Result<ManagerBundle> {
     let mut mcp_servers = effective_mcp_servers(&state.mcp_config, state.auth.as_ref());
     if !servers.is_empty() {
-        let wanted_servers = servers.iter().cloned().collect::<HashSet<_>>();
-        for server_name in &wanted_servers {
-            if !mcp_servers.contains_key(server_name) {
+        let mut wanted_keys = HashSet::new();
+        for server_name in servers {
+            let key = server_key(&state.mcp_config, server_name);
+            if !mcp_servers.contains_key(&key) {
                 bail!("unknown MCP server '{server_name}'");
             }
+            wanted_keys.insert(key);
         }
-        mcp_servers.retain(|name, _| wanted_servers.contains(name));
+        mcp_servers.retain(|key, _| wanted_keys.contains(key));
     }
 
-    let mut server_names = mcp_servers.keys().cloned().collect::<Vec<_>>();
+    let mut server_names = mcp_servers
+        .keys()
+        .map(|key| key.name().to_string())
+        .collect::<Vec<_>>();
     server_names.sort();
 
     let auth_entries = compute_auth_statuses(
@@ -717,7 +732,7 @@ async fn manager_bundle_for_servers(
     .await;
     let auth_statuses = auth_entries
         .iter()
-        .map(|(name, entry)| (name.clone(), entry.auth_state.into()))
+        .map(|(key, entry)| (key.name().to_string(), entry.auth_state.into()))
         .collect::<HashMap<_, _>>();
 
     let (tx_event, rx_event) = unbounded();
@@ -742,6 +757,7 @@ async fn manager_bundle_for_servers(
         client_mcp_extensions: ClientMcpExtensions::default(),
         auth: state.auth.clone(),
         auth_manager: Some(Arc::clone(&state.auth_manager)),
+        runtime_auth: None,
         elicitation_reviewer: None,
         elicitation_lifecycle: None,
     })
@@ -822,18 +838,18 @@ async fn build_tool_catalog(bundle: &ManagerBundle) -> ToolCatalog {
 fn tool_catalog_from_infos(mut tool_infos: Vec<ToolInfo>) -> ToolCatalog {
     tool_infos.sort_by(|left, right| {
         let left_name = exported_tool_base_name(
-            &left.server_name,
+            left.server_name(),
             left.connector_name.as_deref(),
             &left.tool.name,
         );
         let right_name = exported_tool_base_name(
-            &right.server_name,
+            right.server_name(),
             right.connector_name.as_deref(),
             &right.tool.name,
         );
         left_name
             .cmp(&right_name)
-            .then_with(|| left.server_name.cmp(&right.server_name))
+            .then_with(|| left.server_name().cmp(right.server_name()))
             .then_with(|| left.tool.name.cmp(&right.tool.name))
     });
 
@@ -842,14 +858,14 @@ fn tool_catalog_from_infos(mut tool_infos: Vec<ToolInfo>) -> ToolCatalog {
         .into_iter()
         .map(|tool_info| {
             let base_name = exported_tool_base_name(
-                &tool_info.server_name,
+                tool_info.server_name(),
                 tool_info.connector_name.as_deref(),
                 &tool_info.tool.name,
             );
             let exported_tool = unique_exported_tool_name(&base_name, &mut used_names);
             let supports_parallel_tool_calls = effective_supports_parallel_tool_calls(&tool_info);
             ToolCatalogEntry {
-                server: tool_info.server_name,
+                server: tool_info.server_name().to_string(),
                 raw_tool: tool_info.tool.name.to_string(),
                 exported_tool,
                 callable_name: tool_info.callable_name,
@@ -930,7 +946,7 @@ impl ServerHandler for CxporterMcpServer {
                 arguments,
                 meta,
                 /*requested_timeout*/ None,
-                /*wait_for_server*/ true,
+                McpToolStartup::Wait,
             )
             .await
             .map_err(|error| {
@@ -1071,8 +1087,11 @@ async fn list_servers(
             .await
             .ok_or_else(|| anyhow!("MCP runtime has no current binding"))?;
         (
-            binding.list_all_resources(|_| true).await,
-            binding.list_all_resource_templates(|_| true).await,
+            binding.list_all_resources(|_| true).await.by_server,
+            binding
+                .list_all_resource_templates(|_| true)
+                .await
+                .by_server,
         )
     } else {
         (HashMap::new(), HashMap::new())
@@ -1085,8 +1104,12 @@ async fn list_servers(
             name: name.clone(),
             tools: tools_by_server.remove(name).unwrap_or_default(),
             tool_aliases: aliases_by_server.remove(name).unwrap_or_default(),
-            resources: values_to_json(resources_by_server.get(name)),
-            resource_templates: values_to_json(templates_by_server.get(name)),
+            resources: values_to_json(
+                resources_by_server.get(&server_key(&state.mcp_config, name)),
+            ),
+            resource_templates: values_to_json(
+                templates_by_server.get(&server_key(&state.mcp_config, name)),
+            ),
             auth_status: auth_status_to_wire(
                 *bundle
                     .auth_statuses
@@ -1140,7 +1163,7 @@ async fn call_tool_once(
                 Some(arguments),
                 /*meta*/ None,
                 /*requested_timeout*/ None,
-                /*wait_for_server*/ true,
+                McpToolStartup::Wait,
             )
             .await
             .map(|result| result.result)
@@ -1158,7 +1181,11 @@ async fn read_resource(
     let bundle = manager_bundle(state, Some(server)).await?;
     let result = bundle
         .manager
-        .latest_read_resource(server, ReadResourceRequestParams::new(uri.to_string()))
+        .latest_read_resource(
+            server,
+            /*environment_id*/ None,
+            ReadResourceRequestParams::new(uri.to_string()),
+        )
         .await;
     shutdown(bundle).await;
     result
@@ -1380,7 +1407,7 @@ fn inspect_auth(
 ) -> Result<AuthReport> {
     let servers = effective_mcp_servers(&state.mcp_config, state.auth.as_ref());
     let server = servers
-        .get(server_name)
+        .get(&server_key(&state.mcp_config, server_name))
         .ok_or_else(|| anyhow!("unknown MCP server '{server_name}'"))?;
     let config = server.config();
 
@@ -1632,6 +1659,7 @@ fn oauth_store_mode_to_wire(mode: OAuthCredentialsStoreMode) -> &'static str {
         OAuthCredentialsStoreMode::Auto => "auto",
         OAuthCredentialsStoreMode::File => "file",
         OAuthCredentialsStoreMode::Keyring => "keyring",
+        OAuthCredentialsStoreMode::Disabled => "disabled",
     }
 }
 
@@ -1665,6 +1693,7 @@ fn load_mcp_oauth_access_token(
             load_mcp_oauth_access_token_from_keyring(server_name, url)
                 .with_context(|| "failed to read OAuth tokens from keyring".to_string())
         }
+        OAuthCredentialsStoreMode::Disabled => Ok(None),
     }
 }
 
@@ -2087,7 +2116,7 @@ async fn execute_batch_call(
                     Some(arguments),
                     /*meta*/ None,
                     /*requested_timeout*/ None,
-                    /*wait_for_server*/ true,
+                    McpToolStartup::Wait,
                 )
                 .await
                 .map(|result| result.result)
